@@ -1,3 +1,4 @@
+import runtime_config  # Must be first to set thread limits before numpy/torch
 import logging
 import os
 import re
@@ -215,21 +216,31 @@ def _postprocess_via_processor(
         logger.warning("post_process_instance_segmentation returned 0 masks — falling back")
         return None
 
+    # Infer score source from model outputs for consistent reporting
+    score_source = None
+    if getattr(outputs, "iou_scores", None) is not None:
+        score_source = "iou_scores"
+    elif getattr(outputs, "pred_logits", None) is not None:
+        score_source = "pred_logits"
+
     return {
         "masks": masks,
         "scores": scores,
         "boxes": boxes,
+        "score_source": score_source,
     }
 
 
 def _postprocess_manual(
     outputs: Any,
-    image_size: Tuple[int, int],
     mask_threshold: float,
     score_threshold: float = DEFAULT_THRESHOLD,
     max_instances: int = 20,
 ) -> dict:
-    """Fallback: extract masks directly from model output tensors."""
+    """Fallback: extract masks directly from model output tensors.
+
+    Note: This function does not resize masks to the original image size.
+    If needed, resize should be done by the caller using the target_sizes from processor inputs."""
     pred_masks = getattr(outputs, "pred_masks", None)
     if pred_masks is None:
         pred_masks = getattr(outputs, "masks", None)
@@ -316,7 +327,7 @@ def _postprocess_manual(
             len(masks_out),
         )
 
-    return {"masks": masks_out, "scores": scores_out, "boxes": boxes_out}
+    return {"masks": masks_out, "scores": scores_out, "boxes": boxes_out, "score_source": score_source if has_scores else None}
 
 
 def run_sam3_local(
@@ -327,12 +338,24 @@ def run_sam3_local(
     device_str: str,
     threshold: float = DEFAULT_THRESHOLD,
     mask_threshold: float = DEFAULT_MASK_THRESHOLD,
+    image: Optional[Image.Image] = None,
 ) -> dict:
     """Run SAM3 segmentation and return post-processed results dict.
 
+    Args:
+        prompt: Text prompt for SAM3
+        image_path: Path to input image (used if image not provided)
+        processor: SAM3 processor
+        model: SAM3 model
+        device_str: Device to run on
+        threshold: Detection threshold
+        mask_threshold: Mask threshold
+        image: Optional pre-loaded PIL Image (avoids double-loading)
+
     Returns dict with keys: masks (list[Tensor]), scores (list), boxes (list).
     """
-    image = Image.open(image_path).convert("RGB")
+    if image is None:
+        image = Image.open(image_path).convert("RGB")
     inputs = _build_inputs(processor, image, prompt, device_str)
 
     with torch.no_grad():
@@ -353,7 +376,6 @@ def run_sam3_local(
                      mask_threshold)
         results = _postprocess_manual(
             outputs,
-            image.size,
             mask_threshold,
             score_threshold=threshold,
         )
@@ -361,16 +383,12 @@ def run_sam3_local(
     masks = results.get("masks", [])
     scores = results.get("scores", [])
     boxes = results.get("boxes", [])
+    score_source = results.get("score_source")
     results["scores"] = scores
     results["boxes"] = boxes
     results["postprocess_path"] = postprocess_path
 
-    has_iou_scores = False
-    if scores is not None and len(scores) > 0:
-        if isinstance(scores, torch.Tensor):
-            has_iou_scores = bool((scores > 0.0).any())
-        else:
-            has_iou_scores = any(float(s) > 0.0 for s in scores)
+    has_scores = scores is not None and len(scores) > 0
 
     mask_areas = []
     for mask in masks:
@@ -383,17 +401,19 @@ def run_sam3_local(
     area_max = float(np.max(mask_areas)) if mask_areas else 0.0
     score_mean = None
     score_max = None
-    if scores is not None and len(scores) > 0 and has_iou_scores:
+    if has_scores:
         scores_np = scores.detach().cpu().numpy() if hasattr(scores, "detach") else np.array(scores)
         score_mean = float(np.mean(scores_np))
         score_max = float(np.max(scores_np))
 
-    if has_iou_scores:
+    # Log with explicit score source information
+    if score_source:
         logger.info(
-            "Segmentation summary | prompt='%s' | mode=%s | masks=%d | score_mean=%.3f | score_max=%.3f | area_mean=%.0f px | area_max=%.0f px",
+            "Segmentation summary | prompt='%s' | mode=%s | masks=%d | score_source=%s | score_mean=%.3f | score_max=%.3f | area_mean=%.0f px | area_max=%.0f px",
             prompt,
             postprocess_path,
             len(masks),
+            score_source,
             score_mean,
             score_max,
             area_mean,
@@ -401,7 +421,7 @@ def run_sam3_local(
         )
     else:
         logger.info(
-            "Segmentation summary | prompt='%s' | mode=%s | masks=%d | IoU scores unavailable | area_mean=%.0f px | area_max=%.0f px",
+            "Segmentation summary | prompt='%s' | mode=%s | masks=%d | scores_unavailable | area_mean=%.0f px | area_max=%.0f px",
             prompt,
             postprocess_path,
             len(masks),
@@ -416,10 +436,19 @@ def overlay_masks_on_image(
     image_path: Path,
     results: dict,
     alpha: float = 0.5,
+    image: Optional[Image.Image] = None,
 ) -> Image.Image:
-    """Overlay all instance masks on the original image with distinct colors."""
-    base = Image.open(image_path).convert("RGB")
-    base_np = np.array(base, dtype=np.float32)
+    """Overlay all instance masks on the original image with distinct colors.
+
+    Args:
+        image_path: Path to input image (used if image not provided)
+        results: Segmentation results dict with masks
+        alpha: Blend factor for mask overlay
+        image: Optional pre-loaded PIL Image (avoids double-loading)
+    """
+    if image is None:
+        image = Image.open(image_path).convert("RGB")
+    base_np = np.array(image, dtype=np.float32)
 
     masks = results["masks"]
     for i, mask in enumerate(masks):
@@ -429,7 +458,7 @@ def overlay_masks_on_image(
 
         if mask_np.shape[:2] != base_np.shape[:2]:
             mask_pil = Image.fromarray(mask_np.astype(np.uint8) * 255, mode="L")
-            mask_pil = mask_pil.resize(base.size, Image.Resampling.BILINEAR)
+            mask_pil = mask_pil.resize(image.size, Image.Resampling.BILINEAR)
             mask_np = np.array(mask_pil) > 127
 
         color = np.array(INSTANCE_COLORS[i % len(INSTANCE_COLORS)], dtype=np.float32)
@@ -567,6 +596,12 @@ def _write_run_summary_header(run_dir: Path, device_str: str) -> Path:
     return summary_path
 
 
+def _sanitize_for_log(text: str, max_len: int = 200) -> str:
+    """Sanitize text for log files: normalize whitespace, escape newlines/tabs."""
+    sanitized = text.replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+    return sanitized[:max_len]
+
+
 def _append_run_event(
     summary_path: Path,
     *,
@@ -578,10 +613,14 @@ def _append_run_event(
     mask_threshold: Optional[float] = None,
     notes: Optional[str] = None,
 ) -> None:
+    # Sanitize prompt and notes for single-line log format
+    safe_prompt = _sanitize_for_log(prompt)
+    safe_notes = _sanitize_for_log(notes) if notes else None
+
     event_lines = [
         f"- time: {datetime.now().isoformat(timespec='seconds')}",
         f"  mode: {mode}",
-        f"  prompt: {prompt}",
+        f"  prompt: {safe_prompt}",
         f"  image: {image_name}",
         f"  output: {output_path}",
     ]
@@ -589,29 +628,29 @@ def _append_run_event(
         event_lines.append(f"  threshold: {threshold:.4f}")
     if mask_threshold is not None:
         event_lines.append(f"  mask_threshold: {mask_threshold:.4f}")
-    if notes:
-        event_lines.append(f"  notes: {notes}")
+    if safe_notes:
+        event_lines.append(f"  notes: {safe_notes}")
 
     with summary_path.open("a", encoding="utf-8") as f:
         f.write("\n".join(event_lines) + "\n")
 
 
 def _ask_threshold_range() -> Optional[List[float]]:
-    """Ask user whether to run a threshold sweep. Returns list of thresholds or None."""
-    answer = input("Threshold range? (yes/no)\n> ").strip().lower()
+    """Ask user whether to run a mask-threshold sweep. Returns list of mask thresholds or None."""
+    answer = input("Run mask-threshold sweep? (yes/no)\n> ").strip().lower()
     if answer not in {"yes", "y"}:
         return None
 
     try:
-        low = float(input("Lower threshold (e.g. 0.1): ").strip())
-        high = float(input("Upper threshold (e.g. 0.9): ").strip())
-        step = float(input("Step size (e.g. 0.1): ").strip())
+        low = float(input("Lower mask threshold (e.g. 0.55): ").strip())
+        high = float(input("Upper mask threshold (e.g. 0.95): ").strip())
+        step = float(input("Step size (e.g. 0.05): ").strip())
     except ValueError:
-        print("Invalid number entered, skipping threshold sweep.")
+        print("Invalid number entered, skipping mask-threshold sweep.")
         return None
 
-    if not (0.0 < low < 1.0 and 0.0 < high <= 1.0 and step > 0):
-        print("Thresholds must be in (0, 1] and step must be positive.")
+    if not (0.0 < low <= 1.0 and 0.0 < high <= 1.0 and step > 0):
+        print("Mask thresholds must be in (0, 1] and step must be positive.")
         return None
 
     if low > high:
@@ -623,7 +662,7 @@ def _ask_threshold_range() -> Optional[List[float]]:
         thresholds.append(round(val, 4))
         val += step
 
-    print(f"Will generate {len(thresholds)} images: {[f'{t:.2f}' for t in thresholds]}")
+    print(f"Will generate {len(thresholds)} images with mask_thresholds: {[f'{t:.2f}' for t in thresholds]}")
     return thresholds
 
 
@@ -682,6 +721,8 @@ def _run_single(
     output_dir: Path = OUTPUT_DIR,
     include_threshold_in_name: bool = False,
 ) -> Path:
+    # Load image once to avoid repeated I/O
+    image = Image.open(image_path).convert("RGB")
     results = run_sam3_local(
         prompt=prompt,
         image_path=image_path,
@@ -690,8 +731,9 @@ def _run_single(
         device_str=device_str,
         threshold=threshold,
         mask_threshold=mask_threshold,
+        image=image,
     )
-    overlay = overlay_masks_on_image(image_path=image_path, results=results)
+    overlay = overlay_masks_on_image(image_path=image_path, results=results, image=image)
     return save_output(
         image_path=image_path,
         overlay_image=overlay,
@@ -703,6 +745,18 @@ def _run_single(
 
 
 def main() -> None:
+    # Apply runtime configuration: limit threads and check RAM
+    runtime_config.apply_torch_thread_limit()
+    available_gb = runtime_config.check_available_ram()
+    thread_cfg = runtime_config.get_thread_config()
+    logger.info(
+        "Runtime: using %d/%d CPU threads (reserve_cores=%d), available RAM: %.1f GB",
+        thread_cfg["using_threads"],
+        thread_cfg["total_cores"],
+        thread_cfg["reserve_cores"],
+        available_gb,
+    )
+
     print(f"\nLoading SAM3 from '{LOCAL_MODEL_DIR}' ...")
     try:
         processor, model, device_str = load_local_sam3()

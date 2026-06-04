@@ -4,3 +4,5 @@ transformers
 huggingface_hub
 Pillow
 numpy
+google-genai
+psutil
