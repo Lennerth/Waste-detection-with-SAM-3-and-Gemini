@@ -1,0 +1,48 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Environment / secrets
+.env
+.env.*
+*.key
+*.pem
+
+# Local data and generated outputs
+Data/
+outputs/
+report/
+
+# Model files (downloaded via download_model.py)
+model/
+
+# Presentations and documents
+*.pptx
+*.ppt
+*.docx
+*.pdf
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini
