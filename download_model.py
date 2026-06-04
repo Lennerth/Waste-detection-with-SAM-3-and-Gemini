@@ -9,6 +9,7 @@ and no longer needs a token or internet connection.
 """
 
 import os
+import shutil
 import sys
 from pathlib import Path
 
@@ -29,6 +30,10 @@ def main() -> None:
         if answer not in {"yes", "y"}:
             print("Aborted.")
             return
+        # Clear existing directory to prevent stale artifacts
+        import shutil
+        print(f"  Removing existing directory '{LOCAL_MODEL_DIR}'...")
+        shutil.rmtree(LOCAL_MODEL_DIR)
 
     print(f"Downloading {MODEL_ID} ...")
 

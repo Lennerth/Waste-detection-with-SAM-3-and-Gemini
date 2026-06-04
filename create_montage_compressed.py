@@ -11,8 +11,9 @@ def fname(score, mask):
     return os.path.join(folder, f"threshold_{score:.2f}_mask_{mask:.2f}.png")
 
 # load first tile
-first = Image.open(fname(score_vals[0], mask_vals[0])).convert("RGB")
-tile_w, tile_h = first.size
+with Image.open(fname(score_vals[0], mask_vals[0])) as first_src:
+    first = first_src.convert("RGB")
+    tile_w, tile_h = first.size
 
 cols, rows = len(mask_vals), len(score_vals)
 
@@ -37,10 +38,11 @@ def load_font(size):
 # paste tiles
 for r, score in enumerate(score_vals):
     for c, mask in enumerate(mask_vals):
-        img = Image.open(fname(score, mask)).convert("RGB")
-        if img.size != (tile_w, tile_h):
-            img = img.resize((tile_w, tile_h), Image.Resampling.LANCZOS)
-        montage.paste(img, (left_w + c*tile_w, top_h + r*tile_h))
+        with Image.open(fname(score, mask)) as img_src:
+            img = img_src.convert("RGB")
+            if img.size != (tile_w, tile_h):
+                img = img.resize((tile_w, tile_h), Image.Resampling.LANCZOS)
+            montage.paste(img, (left_w + c*tile_w, top_h + r*tile_h))
 
 # downscale to a sane width for Overleaf + save compressed JPEG
 target_width = 6000
